@@ -15,6 +15,10 @@
  * and so loses every other detent. Here it is decoded as two steps through
  * the unseen state 2, and one detent is reported whenever the roller settles
  * in the other rest state.
+ *
+ * Based on the driver by Ryan Gibb. Changed here: the settle work checks how long
+ * the outputs have really been quiet, and the momentum rule only overrides a
+ * direction that was inferred from a jump.
  */
 
 #define DT_DRV_COMPAT eyelash_roller
@@ -36,12 +40,14 @@ LOG_MODULE_REGISTER(eyelash_roller, CONFIG_SENSOR_LOG_LEVEL);
  * the new rest state this long. The same delayed check also picks up an edge
  * missed while the GPIO interrupt was being serviced.
  */
-#define SETTLE_DELAY K_MSEC(2)
+#define SETTLE_MS 2
+#define SETTLE_DELAY K_MSEC(SETTLE_MS)
 
 /*
  * A delayed interrupt (the radio has priority) can make a slow transition
  * look like a jump. The roller cannot reverse between two detents this close
- * together, so keep the previous direction.
+ * together, so a jump keeps the previous direction. A transition seen in full
+ * is trusted, so one misread cannot carry on through a fast spin.
  */
 #define MOMENTUM_MS 30
 
@@ -64,6 +70,8 @@ struct roller_data {
     uint8_t rest_state;
     int8_t travel;
     int8_t last_dir;
+    bool jumped;
+    int64_t last_edge_ticks;
     int64_t last_detent_ms;
     int16_t pulses;
 };
@@ -103,11 +111,17 @@ static void roller_update(const struct device *dev) {
 
     uint8_t state = roller_get_ab_state(dev);
     uint8_t prev = data->ab_state;
-    data->travel += roller_delta(prev, state);
+    int8_t delta = roller_delta(prev, state);
+    data->travel += delta;
     data->ab_state = state;
+
+    if (delta == 2 || delta == -2) {
+        data->jumped = true;
+    }
 
     if (state == data->rest_state) {
         data->travel = 0;
+        data->jumped = false;
     }
 
     if (state != prev) {
@@ -119,6 +133,7 @@ static void roller_gpio_callback(const struct device *port, struct gpio_callback
                                  uint32_t pins, struct roller_data *data) {
     unsigned int key = irq_lock();
     roller_update(data->dev);
+    data->last_edge_ticks = k_uptime_ticks();
     irq_unlock(key);
 
     k_work_reschedule(&data->settle_work, SETTLE_DELAY);
@@ -142,13 +157,30 @@ static void roller_settle_work_cb(struct k_work *work) {
 
     unsigned int key = irq_lock();
 
+    uint8_t prev = data->ab_state;
     roller_update(data->dev);
+
+    int64_t now_ticks = k_uptime_ticks();
+    if (data->ab_state != prev) {
+        data->last_edge_ticks = now_ticks;
+    }
+
+    /*
+     * This work may already have been queued when a newer edge rescheduled it,
+     * or may itself have found a missed edge. Wait out the rest of the delay.
+     */
+    int64_t remaining = k_ms_to_ticks_ceil64(SETTLE_MS) - (now_ticks - data->last_edge_ticks);
+    if (remaining > 0) {
+        irq_unlock(key);
+        k_work_reschedule(&data->settle_work, K_TICKS(remaining));
+        return;
+    }
 
     if (is_rest_state(data->ab_state) && data->ab_state != data->rest_state) {
         int64_t now = k_uptime_get();
 
         dir = data->travel > 0 ? 1 : (data->travel < 0 ? -1 : data->last_dir);
-        if (data->last_dir != 0 && now - data->last_detent_ms < MOMENTUM_MS) {
+        if (data->jumped && data->last_dir != 0 && now - data->last_detent_ms < MOMENTUM_MS) {
             dir = data->last_dir;
         }
 
@@ -157,6 +189,7 @@ static void roller_settle_work_cb(struct k_work *work) {
         data->last_detent_ms = now;
         data->rest_state = data->ab_state;
         data->travel = 0;
+        data->jumped = false;
     }
 
     irq_unlock(key);
