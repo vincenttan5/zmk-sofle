@@ -1,0 +1,7 @@
+description: |
+  Scroll by a fixed number of wheel steps on press. The parameter is the number
+  of steps: positive scrolls up, negative scrolls down.
+
+compatible: "eyelash,behavior-scroll-step"
+
+include: one_param.yaml
