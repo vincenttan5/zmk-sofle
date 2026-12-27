@@ -16,9 +16,9 @@
  * the unseen state 2, and one detent is reported whenever the roller settles
  * in the other rest state.
  *
- * Based on the driver by Ryan Gibb. Changed here so that a late settle check can
- * neither lose a detent nor change its direction: a rest is judged by the times of
- * the edges around it, and detents are queued for the work to report in order. The
+ * Based on the driver by Ryan Gibb. Changed here so that a settle check that runs
+ * late does not lose a detent or change its direction: a rest is judged by the times
+ * of the edges around it, and detents are queued and reported in order. The
  * momentum rule only overrides a direction that was inferred from a jump, both
  * outputs are read at once, and the first rest after boot is only a baseline.
  */
@@ -58,6 +58,13 @@ LOG_MODULE_REGISTER(eyelash_roller, CONFIG_SENSOR_LOG_LEVEL);
 /* Detents waiting to be reported: over 300 ms of fast spinning. */
 #define MAX_PENDING 16
 
+/*
+ * ZMK turns each report into a press and, 5 ms later, a release, through a queue
+ * that drops what does not fit. Reports are spaced so that the release goes first,
+ * or a backlog of volume steps could leave the key held down.
+ */
+#define REPORT_GAP K_MSEC(6)
+
 #define REST_UNKNOWN 0xff
 
 struct roller_config {
@@ -71,6 +78,7 @@ struct roller_data {
     struct gpio_callback a_gpio_cb;
     struct gpio_callback b_gpio_cb;
     struct k_work_delayable settle_work;
+    struct k_work_delayable report_work;
 
     sensor_trigger_handler_t handler;
     const struct sensor_trigger *trigger;
@@ -196,25 +204,28 @@ static void roller_b_gpio_callback(const struct device *port, struct gpio_callba
     roller_gpio_callback(port, cb, pins, CONTAINER_OF(cb, struct roller_data, b_gpio_cb));
 }
 
-/* Report queued detents one at a time, so that a reversal does not cancel out. */
-static void roller_report(struct roller_data *data) {
-    while (true) {
-        unsigned int key = irq_lock();
-        if (data->pending_count == 0) {
-            irq_unlock(key);
-            return;
-        }
-        int8_t dir = data->pending[data->pending_head];
-        data->pending_head = (data->pending_head + 1) % MAX_PENDING;
-        data->pending_count--;
-        data->pulses += dir * STEPS_PER_DETENT;
-        irq_unlock(key);
+/* Report one queued detent, then keep REPORT_GAP clear before the next. */
+static void roller_report_work_cb(struct k_work *work) {
+    struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+    struct roller_data *data = CONTAINER_OF(dwork, struct roller_data, report_work);
 
-        LOG_DBG("detent, direction %d", dir);
-        if (data->handler != NULL) {
-            data->handler(data->dev, data->trigger);
-        }
+    unsigned int key = irq_lock();
+    if (data->pending_count == 0) {
+        irq_unlock(key);
+        return;
     }
+    int8_t dir = data->pending[data->pending_head];
+    data->pending_head = (data->pending_head + 1) % MAX_PENDING;
+    data->pending_count--;
+    data->pulses += dir * STEPS_PER_DETENT;
+    irq_unlock(key);
+
+    LOG_DBG("detent, direction %d", dir);
+    if (data->handler != NULL) {
+        data->handler(data->dev, data->trigger);
+    }
+
+    k_work_schedule(&data->report_work, REPORT_GAP);
 }
 
 static void roller_settle_work_cb(struct k_work *work) {
@@ -244,7 +255,8 @@ static void roller_settle_work_cb(struct k_work *work) {
         k_work_reschedule(&data->settle_work, K_TICKS(remaining));
     }
 
-    roller_report(data);
+    /* Does nothing if a report is already due. */
+    k_work_schedule(&data->report_work, K_NO_WAIT);
 }
 
 static int roller_setup_int(const struct device *dev, bool enable) {
@@ -339,6 +351,7 @@ static int roller_init(const struct device *dev) {
 
     data->dev = dev;
     k_work_init_delayable(&data->settle_work, roller_settle_work_cb);
+    k_work_init_delayable(&data->report_work, roller_report_work_cb);
 
     gpio_init_callback(&data->a_gpio_cb, roller_a_gpio_callback, BIT(cfg->a.pin));
     gpio_init_callback(&data->b_gpio_cb, roller_b_gpio_callback, BIT(cfg->b.pin));
@@ -353,7 +366,8 @@ static int roller_init(const struct device *dev) {
 }
 
 #define ROLLER_INST(n)                                                                             \
-    BUILD_ASSERT(DT_SAME_NODE(DT_INST_GPIO_CTLR(n, a_gpios), DT_INST_GPIO_CTLR(n, b_gpios)),       \
+    BUILD_ASSERT(DT_SAME_NODE(DT_INST_PHANDLE_BY_IDX(n, a_gpios, 0),                               \
+                              DT_INST_PHANDLE_BY_IDX(n, b_gpios, 0)),                              \
                  "both outputs must be on the same GPIO port");                                    \
     static struct roller_data roller_data_##n;                                                     \
     static const struct roller_config roller_cfg_##n = {                                           \
