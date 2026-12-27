@@ -17,10 +17,11 @@
  * in the other rest state.
  *
  * Based on the driver by Ryan Gibb. Changed here so that a settle check that runs
- * late does not lose a detent or change its direction: a rest is judged by the times
- * of the edges around it, and detents are queued and reported in order. The
- * momentum rule only overrides a direction that was inferred from a jump, both
- * outputs are read at once, and the first rest after boot is only a baseline.
+ * late does not by itself lose a detent or change its direction: a rest is judged by
+ * the times of the edges around it, and detents are queued (up to MAX_PENDING, then
+ * dropped whole) and reported in order. The momentum rule only overrides a direction
+ * that was inferred from a jump, both outputs are read at once, and the first rest
+ * after boot is only a baseline.
  */
 
 #define DT_DRV_COMPAT eyelash_roller
@@ -59,9 +60,9 @@ LOG_MODULE_REGISTER(eyelash_roller, CONFIG_SENSOR_LOG_LEVEL);
 #define MAX_PENDING 16
 
 /*
- * ZMK turns each report into a press and, 5 ms later, a release, through a queue
- * that drops what does not fit. Reports are spaced so that the release goes first,
- * or a backlog of volume steps could leave the key held down.
+ * ZMK turns a volume report into a press and, 5 ms later, a release, through a queue
+ * that drops what does not fit. Reports are spaced so that the release goes first, or
+ * a backlog could leave the key held down. Keep this longer than any knob tap-ms.
  */
 #define REPORT_GAP K_MSEC(6)
 
@@ -205,10 +206,7 @@ static void roller_b_gpio_callback(const struct device *port, struct gpio_callba
 }
 
 /* Report one queued detent, then keep REPORT_GAP clear before the next. */
-static void roller_report_work_cb(struct k_work *work) {
-    struct k_work_delayable *dwork = k_work_delayable_from_work(work);
-    struct roller_data *data = CONTAINER_OF(dwork, struct roller_data, report_work);
-
+static void roller_report_next(struct roller_data *data) {
     unsigned int key = irq_lock();
     if (data->pending_count == 0) {
         irq_unlock(key);
@@ -226,6 +224,12 @@ static void roller_report_work_cb(struct k_work *work) {
     }
 
     k_work_schedule(&data->report_work, REPORT_GAP);
+}
+
+static void roller_report_work_cb(struct k_work *work) {
+    struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+
+    roller_report_next(CONTAINER_OF(dwork, struct roller_data, report_work));
 }
 
 static void roller_settle_work_cb(struct k_work *work) {
@@ -255,8 +259,13 @@ static void roller_settle_work_cb(struct k_work *work) {
         k_work_reschedule(&data->settle_work, K_TICKS(remaining));
     }
 
-    /* Does nothing if a report is already due. */
-    k_work_schedule(&data->report_work, K_NO_WAIT);
+    /*
+     * Report from here unless the gap is still running. Queueing the first report
+     * would let a layer change that is already waiting go ahead of it.
+     */
+    if (!k_work_delayable_is_pending(&data->report_work)) {
+        roller_report_next(data);
+    }
 }
 
 static int roller_setup_int(const struct device *dev, bool enable) {
