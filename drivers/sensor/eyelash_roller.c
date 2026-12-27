@@ -16,9 +16,11 @@
  * the unseen state 2, and one detent is reported whenever the roller settles
  * in the other rest state.
  *
- * Based on the driver by Ryan Gibb. Changed here: the settle work checks how long
- * the outputs have really been quiet, and the momentum rule only overrides a
- * direction that was inferred from a jump.
+ * Based on the driver by Ryan Gibb. Changed here so that a late settle check can
+ * neither lose a detent nor change its direction: a rest is judged by the times of
+ * the edges around it, and detents are queued for the work to report in order. The
+ * momentum rule only overrides a direction that was inferred from a jump, both
+ * outputs are read at once, and the first rest after boot is only a baseline.
  */
 
 #define DT_DRV_COMPAT eyelash_roller
@@ -42,6 +44,7 @@ LOG_MODULE_REGISTER(eyelash_roller, CONFIG_SENSOR_LOG_LEVEL);
  */
 #define SETTLE_MS 2
 #define SETTLE_DELAY K_MSEC(SETTLE_MS)
+#define SETTLE_TICKS k_ms_to_ticks_ceil64(SETTLE_MS)
 
 /*
  * A delayed interrupt (the radio has priority) can make a slow transition
@@ -50,6 +53,12 @@ LOG_MODULE_REGISTER(eyelash_roller, CONFIG_SENSOR_LOG_LEVEL);
  * is trusted, so one misread cannot carry on through a fast spin.
  */
 #define MOMENTUM_MS 30
+#define MOMENTUM_TICKS k_ms_to_ticks_ceil64(MOMENTUM_MS)
+
+/* Detents waiting to be reported: over 300 ms of fast spinning. */
+#define MAX_PENDING 16
+
+#define REST_UNKNOWN 0xff
 
 struct roller_config {
     const struct gpio_dt_spec a;
@@ -72,16 +81,23 @@ struct roller_data {
     int8_t last_dir;
     bool jumped;
     int64_t last_edge_ticks;
-    int64_t last_detent_ms;
+    int64_t last_detent_ticks;
+    int8_t pending[MAX_PENDING];
+    uint8_t pending_head;
+    uint8_t pending_count;
     int16_t pulses;
 };
 
 static bool is_rest_state(uint8_t state) { return state == 0 || state == 3; }
 
+/* Read both outputs in one go, so that a change between two reads cannot be seen as a state. */
 static uint8_t roller_get_ab_state(const struct device *dev) {
     const struct roller_config *cfg = dev->config;
+    gpio_port_value_t value = 0;
 
-    return (gpio_pin_get_dt(&cfg->a) << 1) | gpio_pin_get_dt(&cfg->b);
+    gpio_port_get(cfg->a.port, &value);
+
+    return (((value >> cfg->a.pin) & 1) << 1) | ((value >> cfg->b.pin) & 1);
 }
 
 static int8_t roller_delta(uint8_t prev, uint8_t new) {
@@ -105,11 +121,8 @@ static int8_t roller_delta(uint8_t prev, uint8_t new) {
     }
 }
 
-/* Track the outputs. Called from the GPIO interrupt and from the settle work. */
-static void roller_update(const struct device *dev) {
-    struct roller_data *data = dev->data;
-
-    uint8_t state = roller_get_ab_state(dev);
+/* Take in a new sample of the outputs. Call with interrupts locked. */
+static void roller_update(struct roller_data *data, uint8_t state) {
     uint8_t prev = data->ab_state;
     int8_t delta = roller_delta(prev, state);
     data->travel += delta;
@@ -129,11 +142,45 @@ static void roller_update(const struct device *dev) {
     }
 }
 
+/*
+ * If the outputs have held a new rest state for SETTLE_MS, queue a detent. Call with
+ * interrupts locked, and before a new edge replaces the state being judged.
+ */
+static void roller_accept_rest(struct roller_data *data, int64_t now) {
+    if (!is_rest_state(data->ab_state) || data->ab_state == data->rest_state ||
+        now - data->last_edge_ticks < SETTLE_TICKS) {
+        return;
+    }
+
+    /* Coming to rest for the first time is not a whole detent. */
+    if (data->rest_state != REST_UNKNOWN) {
+        int8_t dir = data->travel > 0 ? 1 : (data->travel < 0 ? -1 : data->last_dir);
+        if (data->jumped && data->last_dir != 0 &&
+            data->last_edge_ticks - data->last_detent_ticks < MOMENTUM_TICKS) {
+            dir = data->last_dir;
+        }
+
+        if (dir != 0 && data->pending_count < MAX_PENDING) {
+            data->pending[(data->pending_head + data->pending_count) % MAX_PENDING] = dir;
+            data->pending_count++;
+        }
+
+        data->last_dir = dir;
+        data->last_detent_ticks = data->last_edge_ticks;
+    }
+
+    data->rest_state = data->ab_state;
+    data->travel = 0;
+    data->jumped = false;
+}
+
 static void roller_gpio_callback(const struct device *port, struct gpio_callback *cb,
                                  uint32_t pins, struct roller_data *data) {
     unsigned int key = irq_lock();
-    roller_update(data->dev);
-    data->last_edge_ticks = k_uptime_ticks();
+    int64_t now = k_uptime_ticks();
+    roller_accept_rest(data, now);
+    roller_update(data, roller_get_ab_state(data->dev));
+    data->last_edge_ticks = now;
     irq_unlock(key);
 
     k_work_reschedule(&data->settle_work, SETTLE_DELAY);
@@ -149,57 +196,55 @@ static void roller_b_gpio_callback(const struct device *port, struct gpio_callba
     roller_gpio_callback(port, cb, pins, CONTAINER_OF(cb, struct roller_data, b_gpio_cb));
 }
 
-/* The outputs have been quiet for SETTLE_DELAY: report a detent if we moved. */
-static void roller_settle_work_cb(struct k_work *work) {
-    struct k_work_delayable *dwork = k_work_delayable_from_work(work);
-    struct roller_data *data = CONTAINER_OF(dwork, struct roller_data, settle_work);
-    int8_t dir = 0;
-
-    unsigned int key = irq_lock();
-
-    uint8_t prev = data->ab_state;
-    roller_update(data->dev);
-
-    int64_t now_ticks = k_uptime_ticks();
-    if (data->ab_state != prev) {
-        data->last_edge_ticks = now_ticks;
-    }
-
-    /*
-     * This work may already have been queued when a newer edge rescheduled it,
-     * or may itself have found a missed edge. Wait out the rest of the delay.
-     */
-    int64_t remaining = k_ms_to_ticks_ceil64(SETTLE_MS) - (now_ticks - data->last_edge_ticks);
-    if (remaining > 0) {
-        irq_unlock(key);
-        k_work_reschedule(&data->settle_work, K_TICKS(remaining));
-        return;
-    }
-
-    if (is_rest_state(data->ab_state) && data->ab_state != data->rest_state) {
-        int64_t now = k_uptime_get();
-
-        dir = data->travel > 0 ? 1 : (data->travel < 0 ? -1 : data->last_dir);
-        if (data->jumped && data->last_dir != 0 && now - data->last_detent_ms < MOMENTUM_MS) {
-            dir = data->last_dir;
+/* Report queued detents one at a time, so that a reversal does not cancel out. */
+static void roller_report(struct roller_data *data) {
+    while (true) {
+        unsigned int key = irq_lock();
+        if (data->pending_count == 0) {
+            irq_unlock(key);
+            return;
         }
-
+        int8_t dir = data->pending[data->pending_head];
+        data->pending_head = (data->pending_head + 1) % MAX_PENDING;
+        data->pending_count--;
         data->pulses += dir * STEPS_PER_DETENT;
-        data->last_dir = dir;
-        data->last_detent_ms = now;
-        data->rest_state = data->ab_state;
-        data->travel = 0;
-        data->jumped = false;
-    }
+        irq_unlock(key);
 
-    irq_unlock(key);
-
-    if (dir != 0) {
         LOG_DBG("detent, direction %d", dir);
         if (data->handler != NULL) {
             data->handler(data->dev, data->trigger);
         }
     }
+}
+
+static void roller_settle_work_cb(struct k_work *work) {
+    struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+    struct roller_data *data = CONTAINER_OF(dwork, struct roller_data, settle_work);
+
+    unsigned int key = irq_lock();
+    int64_t now = k_uptime_ticks();
+    uint8_t state = roller_get_ab_state(data->dev);
+
+    if (state != data->ab_state) {
+        /* An edge was missed, so there is no telling how long the old state lasted. */
+        roller_update(data, state);
+        data->last_edge_ticks = now;
+    } else {
+        roller_accept_rest(data, now);
+    }
+
+    int64_t remaining = SETTLE_TICKS - (now - data->last_edge_ticks);
+    irq_unlock(key);
+
+    /*
+     * This work may already have been queued when a newer edge rescheduled it,
+     * or may itself have found a missed edge. Wait out the rest of the delay.
+     */
+    if (remaining > 0) {
+        k_work_reschedule(&data->settle_work, K_TICKS(remaining));
+    }
+
+    roller_report(data);
 }
 
 static int roller_setup_int(const struct device *dev, bool enable) {
@@ -226,7 +271,21 @@ static int roller_trigger_set(const struct device *dev, const struct sensor_trig
     data->trigger = trig;
     data->handler = handler;
 
-    return roller_setup_int(dev, true);
+    err = roller_setup_int(dev, true);
+    if (err) {
+        return err;
+    }
+
+    /* Start from where the roller is now. It may be between two detents. */
+    unsigned int key = irq_lock();
+    data->ab_state = roller_get_ab_state(dev);
+    data->rest_state = is_rest_state(data->ab_state) ? data->ab_state : REST_UNKNOWN;
+    data->travel = 0;
+    data->jumped = false;
+    data->last_edge_ticks = k_uptime_ticks();
+    irq_unlock(key);
+
+    return 0;
 }
 
 static int roller_sample_fetch(const struct device *dev, enum sensor_channel chan) {
@@ -290,13 +349,12 @@ static int roller_init(const struct device *dev) {
         return -EIO;
     }
 
-    data->ab_state = roller_get_ab_state(dev);
-    data->rest_state = data->ab_state == 3 ? 3 : 0;
-
     return 0;
 }
 
 #define ROLLER_INST(n)                                                                             \
+    BUILD_ASSERT(DT_SAME_NODE(DT_INST_GPIO_CTLR(n, a_gpios), DT_INST_GPIO_CTLR(n, b_gpios)),       \
+                 "both outputs must be on the same GPIO port");                                    \
     static struct roller_data roller_data_##n;                                                     \
     static const struct roller_config roller_cfg_##n = {                                           \
         .a = GPIO_DT_SPEC_INST_GET(n, a_gpios),                                                    \
