@@ -30,9 +30,20 @@
     scroll_encoder: scroll_encoder {
         compatible = "zmk,behavior-sensor-rotate";
         #sensor-binding-cells = <0>;
-        bindings = <&msc SCRL_DOWN>, <&msc SCRL_UP>;
+        bindings = <&scroll_step (-1)>, <&scroll_step 1>;
 
-        tap-ms = <100>;
+        tap-ms = <0>;
+    };
+
+    // One wheel step per knob click.
+    scroll_step: scroll_step {
+        compatible = "eyelash,behavior-scroll-step";
+        #binding-cells = <1>;
+    };
+
+    scroll_step_input_listener {
+        compatible = "zmk,input-listener";
+        device = <&scroll_step>;
     };
 
     behaviors {
